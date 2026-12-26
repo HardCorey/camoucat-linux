@@ -1680,6 +1680,79 @@ def test_packaged_font_names_are_ascii(tmp_path, monkeypatch):
     assert sorted(packaged[1]) == names
 
 
+def test_linux_package_ships_only_linux_fonts_and_the_linux_locales():
+    """package-linux is linux-only: no M/W/MW font groups, no unlisted locales.
+
+    The identities this fork draws are linux ones, and on Linux fontconfig
+    is handed exactly the claimed OS's groups, so the other OSes' faces are
+    unreachable weight. The locale list is the fork's fixed set (tier 1 +
+    tier 2); a locale baked in beyond it is size, one missing from it falls
+    back to the base en-US strings and must be a deliberate edit here.
+    """
+    package = _package_module()
+    browser = CI_ROOT.parent / "browser"
+    makefile = (browser / "Makefile").read_text(encoding="utf-8")
+
+    target = makefile.split("package-linux:", 1)[1].split("package-macos:", 1)[0]
+    assert "--fonts linux" in target, target
+    assert "--fonts windows" not in target, target
+    assert "--locales $(LINUX_LOCALES)" in target, target
+
+    listed = makefile.split("LINUX_LOCALES ?=", 1)[1].splitlines()[0].split()
+    assert listed == (
+        "en-GB zh-CN zh-TW zh-HK es-ES es-MX fr de ja ko pt-BR pt-PT ru ar "
+        "it hi-IN nl pl tr vi th id"
+    ).split()
+
+    # font_groups_for(linux) is the L-containing groups, nothing else.
+    import json as _json
+    groups = browser / "bundle" / "fonts" / "groups.json"  # may not be extracted locally
+    if groups.exists():
+        assert package.font_groups_for(str(groups), ["linux"]) == ["L", "LM", "LW", "LMW"]
+
+
+def test_select_langpacks_matches_by_language_prefix():
+    package = _package_module()
+    xpis = ["bundle/langpacks/de.xpi", "bundle/langpacks/hi-IN.xpi",
+            "bundle/langpacks/sv-SE.xpi", "bundle/langpacks/zh-CN.xpi"]
+    assert [p.split('/')[-1] for p in package.select_langpacks(xpis, None)] == [
+        "de.xpi", "hi-IN.xpi", "sv-SE.xpi", "zh-CN.xpi"]
+    assert package.select_langpacks(xpis, ["hi"]) == ["bundle/langpacks/hi-IN.xpi"]
+    assert package.select_langpacks(xpis, ["hi-IN", "en-US", "de"]) == [
+        "bundle/langpacks/de.xpi", "bundle/langpacks/hi-IN.xpi"]
+    assert package.select_langpacks(xpis, []) == []
+
+
+def test_packaging_drops_crash_and_update_binaries_but_never_the_gpu_probe():
+    package = _package_module()
+    assert {"crashreporter", "minidump-analyzer", "updater", "pingsender"} <= package.UNNEEDED_PATHS
+    assert "gfxtest" not in package.UNNEEDED_PATHS
+
+
+def test_strip_elf_files_strips_binaries_and_leaves_the_rest(tmp_path):
+    import shutil as _shutil
+    import subprocess as _subprocess
+
+    package = _package_module()
+    binary = _shutil.which("true")
+    assert binary, "a Linux build host has a `true` binary to copy"
+    victim = tmp_path / "helper"
+    victim.write_bytes(pathlib.Path(binary).read_bytes())
+    victim.chmod(0o755)
+    not_elf = tmp_path / "font.bin"
+    not_elf.write_bytes(b"not an ELF file")
+    link = tmp_path / "link"
+    link.symlink_to(victim)
+    before = victim.stat().st_size
+
+    package.strip_elf_files(str(tmp_path))
+
+    assert victim.read_bytes()[:4] == b"\x7fELF"
+    assert victim.stat().st_size <= before
+    _subprocess.run([str(victim)], check=True)
+    assert not_elf.read_bytes() == b"not an ELF file"
+
+
 def _version_rc(company, trademarks, copyright="License: MPL 2"):
     """The version block config/create_rc.py writes for a Windows binary."""
     return (

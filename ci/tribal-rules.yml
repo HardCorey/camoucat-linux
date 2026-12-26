@@ -1112,6 +1112,22 @@ rules:
   # Build
   # -------------------------------------------------------------------------
 
+  - id: linux-package-is-linux-only
+    title: The Linux package ships only Linux font groups and the fork's locale list
+    check: manual   # ci/tests/test_ci.py: test_linux_package_ships_only_linux_fonts_and_the_linux_locales
+    evidence:
+      - "fork decision: this repository is a Linux-only crawler browser, identities drawn with os=\"linux\""
+      - "browser/bundle/FONTS-README.txt: on Linux fontconfig is handed exactly the claimed OS's groups (L, LM, LW, LMW), so M/W/MW faces are unreachable in a Linux package"
+    rationale: >-
+      The Linux package is the product, so it pays for exactly one OS's
+      fonts and the fork's fixed locale list (LINUX_LOCALES in
+      browser/Makefile), not for all three OSes' faces and every official
+      language pack. Removing them changes no value a Linux identity can
+      read. A Windows or macOS identity on this package has no faces, which
+      is the contract: launchers must fix os="linux". The GPU probe,
+      WebRTC, WebGL, canvas and the L* groups stay; their absence is
+      fingerprintable. Detail in docs/linux-slim-package.md.
+
   - id: builds-are-optimized-like-stock
     title: Every build, tested or shipped and on every OS, uses stock's PGO profile, stock's LTO mode and Rust SIMD
     check: automated

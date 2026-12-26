@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import zipfile
@@ -18,14 +19,48 @@ from _mixin import find_src_dir, get_moz_target, list_files, run, temp_cd
 
 # The GPU probe (gfxtest) is NOT here: without it nsIGfxInfo has no data and the
 # driver blocklist refuses every WebGL context where stock Firefox gets one.
-UNNEEDED_PATHS = {'uninstall', 'pingsender.exe', 'pingsender'}
+# crashreporter/updater are already off in assets/base.mozconfig; names stay
+# here so a build that re-enables one still does not ship it in the package.
+UNNEEDED_PATHS = {
+    'uninstall', 'pingsender.exe', 'pingsender',
+    'crashreporter', 'crashreporter.ini', 'minidump-analyzer',
+    'updater', 'updater.ini',
+}
 
 # APPNOTE.TXT 4.4.2: "version made by" host 3 is Unix, whose external
 # attributes carry st_mode in the high 16 bits.
 ZIP_CREATED_ON_UNIX = 3
 
 
-def inject_locales(target_dir, target, version, src_dir):
+def select_langpacks(xpis, locales):
+    """The langpack XPIs for `locales`, or all of them when it is None.
+
+    A wanted code matches an XPI code exactly or by language prefix, either
+    way: Mozilla names the Hindi pack hi-IN while a caller asks for hi, and
+    the reverse happens for other packs. en-US is never an XPI here (it is
+    the base build's own locale), so asking for it matches nothing and is
+    not a miss.
+    """
+    if locales is None:
+        return list(xpis)
+    wanted = [code.lower() for code in locales]
+    picked = []
+    for path in xpis:
+        code = os.path.basename(path)[:-4].lower()
+        if any(code == w or code.startswith(w + '-') or w.startswith(code + '-')
+               for w in wanted):
+            picked.append(path)
+    picked_codes = {os.path.basename(p)[:-4].lower() for p in picked}
+    for w in locales:
+        if w.lower() == 'en-us':
+            continue
+        if not any(c == w.lower() or c.startswith(w.lower() + '-')
+                   or w.lower().startswith(c + '-') for c in picked_codes):
+            print(f'WARNING: no langpack for wanted locale {w} in this Firefox release')
+    return sorted(picked)
+
+
+def inject_locales(target_dir, target, version, src_dir, locales=None):
     """Bake the official language packs in as packaged locales.
 
     Without them a spoofed non-English locale localizes Intl/number/date
@@ -35,6 +70,8 @@ def inject_locales(target_dir, target, version, src_dir):
     those string bundles before add-ons start. Packaged locales are what a
     Mozilla localized build has, selected by intl.locale.requested (the driver).
     """
+    if locales is not None and not locales:
+        return  # base locale only (en-US is built in); nothing to inject
     langpacks = os.path.join('bundle', 'langpacks')
     version_file = os.path.join(langpacks, 'VERSION')
     base_version = version.split('-')[0]
@@ -51,9 +88,12 @@ def inject_locales(target_dir, target, version, src_dir):
         )
     # Mozilla's macOS Japanese build is ja-JP-mac; every other platform ships ja.
     skip = 'ja' if target == 'macos' else 'ja-JP-mac'
-    xpis = sorted(
-        path for path in glob.glob(os.path.join(langpacks, '*.xpi'))
-        if os.path.basename(path)[:-4] != skip
+    xpis = select_langpacks(
+        sorted(
+            path for path in glob.glob(os.path.join(langpacks, '*.xpi'))
+            if os.path.basename(path)[:-4] != skip
+        ),
+        locales,
     )
     run(join([sys.executable, os.path.join('scripts', 'inject-locales.py'),
               '--source-tree', src_dir, target_dir, *xpis]))
@@ -133,6 +173,29 @@ def unreadable_entries(zip_path):
     return out
 
 
+def strip_elf_files(root):
+    """Drop the symbol table from every ELF file under `root` (Linux packages).
+
+    --disable-debug-symbols already keeps DWARF out of the build, but the
+    .symtab still ships in libxul.so and every helper binary. Nothing in a
+    release consumes it (crashreporter is disabled), and a page cannot read
+    it. Non-ELF files (fonts, omni.ja, dictionaries) and symlinks are left
+    alone; a missing `strip` fails loudly rather than shipping fat.
+    """
+    strip = shutil.which('strip')
+    if not strip:
+        raise SystemExit('strip not found: install binutils (the Linux build host has it)')
+    for dirpath, _, files in os.walk(root):
+        for name in files:
+            path = os.path.join(dirpath, name)
+            if os.path.islink(path):
+                continue
+            with open(path, 'rb') as fh:
+                if fh.read(4) != b'\x7fELF':
+                    continue
+            subprocess.run([strip, '--strip-unneeded', path], check=True)
+
+
 def vendor_claims(objdir):
     """Where a Windows binary's version resource names a vendor other than ours.
 
@@ -155,7 +218,8 @@ def vendor_claims(objdir):
     return claims
 
 
-def add_includes_to_package(package_file, includes, fonts, new_file, target, version, src_dir):
+def add_includes_to_package(package_file, includes, fonts, new_file, target, version, src_dir,
+                            locales=None, with_ubo=True):
     with tempfile.TemporaryDirectory() as temp_dir:
         # Extract package
         run(join(['7z', 'x', package_file, f'-o{temp_dir}']), exit_on_fail=False)
@@ -172,6 +236,8 @@ def add_includes_to_package(package_file, includes, fonts, new_file, target, ver
                 target=target,
                 version=version,
                 src_dir=src_dir,
+                locales=locales,
+                with_ubo=with_ubo,
             )
 
         if target == 'macos':
@@ -250,11 +316,14 @@ def add_includes_to_package(package_file, includes, fonts, new_file, target, ver
         if os.path.isdir(fonts_dir):
             ascii_file_names(fonts_dir)
 
-        inject_locales(target_dir, target, version, src_dir)
+        inject_locales(target_dir, target, version, src_dir, locales)
 
         # uBlock Origin, which both launchers load from addons/UBO/ beside the
         # binary: the pin in data/ubo.json, or the release's in CAMOUCAT_UBO.
-        run(join([sys.executable, os.path.join('scripts', 'fetch-ubo.py'), 'stage', target_dir]))
+        # A package built --without-ubo expects the caller to pass
+        # exclude_addons; see docs/linux-slim-package.md.
+        if with_ubo:
+            run(join([sys.executable, os.path.join('scripts', 'fetch-ubo.py'), 'stage', target_dir]))
 
         # Remove unneeded paths
         for path in UNNEEDED_PATHS:
@@ -262,6 +331,9 @@ def add_includes_to_package(package_file, includes, fonts, new_file, target, ver
                 shutil.rmtree(os.path.join(target_dir, path), ignore_errors=True)
             elif os.path.exists(os.path.join(target_dir, path)):
                 os.remove(os.path.join(target_dir, path))
+
+        if target == 'linux':
+            strip_elf_files(temp_dir)
 
         # Update package
         readable_by_all(temp_dir)
@@ -286,6 +358,14 @@ def get_args():
         '--arch', choices=['x86_64', 'i686', 'arm64'], help='Architecture for Windows build'
     )
     parser.add_argument('--fonts', nargs='+', help='Font directories to include under fonts/')
+    parser.add_argument(
+        '--locales', nargs='+',
+        help='Locale codes to bake in (default: all). en-US is the base locale and need not be listed.',
+    )
+    parser.add_argument(
+        '--without-ubo', action='store_true',
+        help='Do not stage uBlock Origin; launchers must then exclude the default addon',
+    )
     return parser.parse_args()
 
 
@@ -343,6 +423,8 @@ def main():
         target=args.os,
         version=args.version,
         src_dir=os.path.abspath(src_dir),
+        locales=None if args.locales in (None, ['all']) else args.locales,
+        with_ubo=not args.without_ubo,
     )
 
     print(f"Packaging complete for {args.os}")

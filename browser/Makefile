@@ -172,6 +172,20 @@ preflight:
 	fi
 	python3 scripts/preflight.py $(cf_source_dir)
 
+# Linux-only fork: identities are drawn with os="linux", and on Linux the
+# fontconfig gate hands fontconfig exactly the groups the claimed OS reads
+# (browser/bundle/FONTS-README.txt), so the M/W/MW groups are dead weight in
+# a Linux package -- roughly half the extracted font bundle. LINUX_LOCALES
+# is the same reasoning for language packs: every other official locale is
+# downloadable weight a linux crawler with a fixed locale list never reads,
+# and a locale outside the list falls back to the base (en-US) strings.
+# Override either on the command line, e.g.
+#   make package-linux arch=x86_64 LINUX_LOCALES="zh-CN zh-TW fr de"
+#   make package-linux arch=x86_64 WITH_UBO=0   # then exclude_addons in the driver
+# en-US is the base build locale and is never a langpack XPI.
+LINUX_LOCALES ?= en-GB zh-CN zh-TW zh-HK es-ES es-MX fr de ja ko pt-BR pt-PT ru ar it hi-IN nl pl tr vi th id
+WITH_UBO ?= 1
+
 package-linux: fonts-extract
 	python3 scripts/package.py linux \
 		--includes \
@@ -180,7 +194,9 @@ package-linux: fonts-extract
 		--version $(version) \
 		--release $(release) \
 		--arch $(arch) \
-		--fonts windows macos linux
+		--fonts linux \
+		--locales $(LINUX_LOCALES) \
+		$(if $(filter 1,$(WITH_UBO)),,--without-ubo)
 
 package-macos: fonts-extract
 	python3 scripts/package.py macos \
